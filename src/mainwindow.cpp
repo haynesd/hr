@@ -1,0 +1,691 @@
+#include "mainwindow.h"
+#include "demod.h"
+#include "hackrflistener.h"
+#include "hackrfsource.h"
+#include "plotutil.h"
+#include "simulatedsource.h"
+#include "spectrumwidget.h"
+#include "waterfallwidget.h"
+
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDockWidget>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPainter>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSettings>
+#include <QSlider>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <limits>
+
+namespace {
+struct Preset {
+    const char* name;
+    int startMHz, stopMHz;
+};
+const Preset kPresets[] = {
+    {"Custom", 0, 0},
+    {"FM broadcast (88–108 MHz)", 88, 108},
+    {"Airband (118–137 MHz)", 118, 137},
+    {"2 m / NOAA (136–175 MHz)", 136, 175},
+    {"70 cm / 433 ISM (420–450 MHz)", 420, 450},
+    {"868/915 ISM (860–930 MHz)", 860, 930},
+    {"Cellular low (700–960 MHz)", 700, 960},
+    {"ADS-B / L-band (1000–1100 MHz)", 1000, 1100},
+    {"2.4 GHz Wi-Fi/BT (2400–2500 MHz)", 2400, 2500},
+    {"5 GHz Wi-Fi (5150–5900 MHz)", 5150, 5900},
+    {"Everything (1–6000 MHz)", 1, 6000},
+};
+constexpr int kFftSizes[] = {64, 128, 256, 512, 1024, 2048, 4096};
+} // namespace
+
+MainWindow::MainWindow(bool demo, QWidget* parent) : QMainWindow(parent)
+{
+    setWindowTitle(tr("HackRF Spectrum Waterfall"));
+    buildUi();
+    loadSettings();
+    if (demo) {
+        const QSignalBlocker block(m_sourceCombo);
+        m_sourceCombo->setCurrentIndex(1);
+    }
+    createSource(m_sourceCombo->currentIndex() == 1);
+
+    m_restartTimer.setSingleShot(true);
+    m_restartTimer.setInterval(350);
+    connect(&m_restartTimer, &QTimer::timeout, this, [this] {
+        // Changing the sweep range while listening goes back to sweeping the new range.
+        if (isListening() || (m_source && m_source->isRunning())) {
+            stopSource();
+            startSource();
+        }
+    });
+    connect(&m_rateTimer, &QTimer::timeout, this, &MainWindow::updateRate);
+    m_rateTimer.start(1000);
+    m_rateClock.start();
+    connect(&m_meterTimer, &QTimer::timeout, this, &MainWindow::updateMeter);
+    m_meterTimer.start(100);
+    onLevelsChanged();
+}
+
+MainWindow::~MainWindow()
+{
+    stopListening();
+    stopSource();
+}
+
+void MainWindow::buildUi()
+{
+    // Plots: spectrum above waterfall, sharing the same horizontal layout.
+    m_spectrum = new SpectrumWidget;
+    m_waterfall = new WaterfallWidget;
+    auto* split = new QSplitter(Qt::Vertical);
+    split->addWidget(m_spectrum);
+    split->addWidget(m_waterfall);
+    split->setStretchFactor(0, 1);
+    split->setStretchFactor(1, 2);
+    split->setHandleWidth(3);
+    setCentralWidget(split);
+
+    // Control panel
+    auto* panel = new QWidget;
+    auto* v = new QVBoxLayout(panel);
+
+    auto* srcBox = new QGroupBox(tr("Source"));
+    auto* srcForm = new QFormLayout(srcBox);
+    m_sourceCombo = new QComboBox;
+    m_sourceCombo->addItems({tr("HackRF One"), tr("Simulated (no hardware)")});
+    m_deviceLabel = new QLabel(tr("Not connected"));
+    m_deviceLabel->setWordWrap(true);
+    m_deviceLabel->setStyleSheet("color: #8b95a5;");
+    m_runButton = new QPushButton(tr("Start"));
+    m_runButton->setMinimumHeight(34);
+    m_runButton->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_R));
+    m_runButton->setToolTip(tr("Start/stop sweeping (Ctrl+R)"));
+    srcForm->addRow(tr("Device"), m_sourceCombo);
+    srcForm->addRow(m_deviceLabel);
+    srcForm->addRow(m_runButton);
+    v->addWidget(srcBox);
+
+    auto* listenBox = new QGroupBox(tr("Listen"));
+    auto* listenForm = new QFormLayout(listenBox);
+    auto* listenHint = new QLabel(tr("Double-click a signal in the waterfall or spectrum to listen to it."));
+    listenHint->setWordWrap(true);
+    listenHint->setStyleSheet("color: #8b95a5;");
+    m_listenFreqSpin = new QDoubleSpinBox;
+    m_listenFreqSpin->setRange(1.0, 6000.0);
+    m_listenFreqSpin->setDecimals(4);
+    m_listenFreqSpin->setSingleStep(0.1);
+    m_listenFreqSpin->setSuffix(" MHz");
+    m_listenFreqSpin->setKeyboardTracking(false);
+    m_listenFreqSpin->setValue(100.1);
+    m_listenFreqSpin->setToolTip(tr("Type a frequency to listen to it directly. Arrow keys step 100 kHz."));
+    m_modeCombo = new QComboBox;  // item index == dsp::Mode value
+    m_modeCombo->addItem(tr("Wide FM (broadcast)"));
+    m_modeCombo->addItem(tr("Narrow FM (two-way radio)"));
+    m_modeCombo->addItem(tr("AM (airband)"));
+    m_volumeSlider = new QSlider(Qt::Horizontal);
+    m_volumeSlider->setRange(0, 100);
+    m_volumeSlider->setValue(60);
+    m_squelchSlider = new QSlider(Qt::Horizontal);
+    m_squelchSlider->setRange(-100, 0);
+    m_squelchSlider->setValue(-100);
+    m_squelchSlider->setToolTip(tr("Mutes the audio while the signal is below this level."));
+    m_squelchLabel = new QLabel(tr("Off"));
+    m_squelchLabel->setMinimumWidth(48);
+    auto* squelchRow = new QHBoxLayout;
+    squelchRow->addWidget(m_squelchSlider, 1);
+    squelchRow->addWidget(m_squelchLabel);
+    m_signalBar = new QProgressBar;
+    m_signalBar->setRange(-100, 0);
+    m_signalBar->setValue(-100);
+    m_signalBar->setFormat("%v dBFS");
+    m_signalBar->setMaximumHeight(16);
+    m_sweepButton = new QPushButton(tr("Back to sweep"));
+    m_sweepButton->setEnabled(false);
+    listenForm->addRow(listenHint);
+    listenForm->addRow(tr("Frequency"), m_listenFreqSpin);
+    listenForm->addRow(tr("Mode"), m_modeCombo);
+    listenForm->addRow(tr("Volume"), m_volumeSlider);
+    listenForm->addRow(tr("Squelch"), squelchRow);
+    listenForm->addRow(tr("Signal"), m_signalBar);
+    listenForm->addRow(m_sweepButton);
+    v->addWidget(listenBox);
+
+    auto* freqBox = new QGroupBox(tr("Frequency"));
+    auto* freqForm = new QFormLayout(freqBox);
+    m_presetCombo = new QComboBox;
+    for (const Preset& p : kPresets)
+        m_presetCombo->addItem(tr(p.name));
+    m_startSpin = new QSpinBox;
+    m_startSpin->setRange(0, 7249);
+    m_startSpin->setSuffix(" MHz");
+    m_stopSpin = new QSpinBox;
+    m_stopSpin->setRange(1, 7250);
+    m_stopSpin->setSuffix(" MHz");
+    m_binCombo = new QComboBox;
+    for (int n : kFftSizes)
+        m_binCombo->addItem(QString("%1 kHz").arg(20000.0 / n, 0, 'g', 4), n);
+    m_binCombo->setToolTip(tr("FFT bin width. Narrower bins show more detail but sweep more slowly."));
+    freqForm->addRow(tr("Preset"), m_presetCombo);
+    freqForm->addRow(tr("Start"), m_startSpin);
+    freqForm->addRow(tr("Stop"), m_stopSpin);
+    freqForm->addRow(tr("Bin width"), m_binCombo);
+    v->addWidget(freqBox);
+
+    auto* gainBox = new QGroupBox(tr("Gain"));
+    auto* gainForm = new QFormLayout(gainBox);
+    m_lnaSpin = new QSpinBox;
+    m_lnaSpin->setRange(0, 40);
+    m_lnaSpin->setSingleStep(8);
+    m_lnaSpin->setSuffix(" dB");
+    m_vgaSpin = new QSpinBox;
+    m_vgaSpin->setRange(0, 62);
+    m_vgaSpin->setSingleStep(2);
+    m_vgaSpin->setSuffix(" dB");
+    m_ampCheck = new QCheckBox(tr("RF amp (+14 dB)"));
+    m_ampCheck->setToolTip(tr("Front-end amplifier. Leave off near strong transmitters to avoid overload."));
+    gainForm->addRow(tr("LNA (IF)"), m_lnaSpin);
+    gainForm->addRow(tr("VGA (BB)"), m_vgaSpin);
+    gainForm->addRow(m_ampCheck);
+    v->addWidget(gainBox);
+
+    auto* dispBox = new QGroupBox(tr("Display"));
+    auto* dispForm = new QFormLayout(dispBox);
+    m_refSpin = new QSpinBox;
+    m_refSpin->setRange(-120, 30);
+    m_refSpin->setSuffix(" dB");
+    m_rangeSpin = new QSpinBox;
+    m_rangeSpin->setRange(10, 150);
+    m_rangeSpin->setSuffix(" dB");
+    auto* autoBtn = new QPushButton(tr("Auto levels"));
+    m_avgCheck = new QCheckBox(tr("Average spectrum"));
+    m_holdCheck = new QCheckBox(tr("Max hold"));
+    auto* clearHoldBtn = new QPushButton(tr("Clear hold"));
+    auto* saveBtn = new QPushButton(tr("Save waterfall image…"));
+    dispForm->addRow(tr("Top"), m_refSpin);
+    dispForm->addRow(tr("Range"), m_rangeSpin);
+    dispForm->addRow(autoBtn);
+    dispForm->addRow(m_avgCheck);
+    auto* holdRow = new QHBoxLayout;
+    holdRow->addWidget(m_holdCheck);
+    holdRow->addWidget(clearHoldBtn);
+    dispForm->addRow(holdRow);
+    dispForm->addRow(saveBtn);
+    v->addWidget(dispBox);
+    v->addStretch(1);
+
+    // Scrollable so the window still fits on smaller screens.
+    auto* scroll = new QScrollArea;
+    scroll->setWidget(panel);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setMinimumWidth(panel->sizeHint().width() + 16);
+
+    auto* dock = new QDockWidget(tr("Controls"));
+    dock->setObjectName("controls");
+    dock->setWidget(scroll);
+    dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+    addDockWidget(Qt::LeftDockWidgetArea, dock);
+
+    m_rateLabel = new QLabel;
+    m_hoverLabel = new QLabel;
+    statusBar()->addWidget(m_hoverLabel, 1);
+    statusBar()->addPermanentWidget(m_rateLabel);
+
+    // Wiring
+    connect(m_runButton, &QPushButton::clicked, this, &MainWindow::toggleRunning);
+    connect(m_sourceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onSourceChanged);
+    connect(m_presetCombo, QOverload<int>::of(&QComboBox::activated), this, &MainWindow::onPresetChosen);
+    connect(m_startSpin, &QSpinBox::editingFinished, this, &MainWindow::onTuningEdited);
+    connect(m_stopSpin, &QSpinBox::editingFinished, this, &MainWindow::onTuningEdited);
+    connect(m_binCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onTuningEdited);
+    for (QSpinBox* s : {m_lnaSpin, m_vgaSpin})
+        connect(s, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onGainChanged);
+    connect(m_ampCheck, &QCheckBox::toggled, this, &MainWindow::onGainChanged);
+    for (QSpinBox* s : {m_refSpin, m_rangeSpin})
+        connect(s, QOverload<int>::of(&QSpinBox::valueChanged), this, &MainWindow::onLevelsChanged);
+    connect(autoBtn, &QPushButton::clicked, this, &MainWindow::autoLevel);
+    connect(m_avgCheck, &QCheckBox::toggled, m_spectrum, &SpectrumWidget::setAveraging);
+    connect(m_holdCheck, &QCheckBox::toggled, m_spectrum, &SpectrumWidget::setMaxHold);
+    connect(clearHoldBtn, &QPushButton::clicked, m_spectrum, &SpectrumWidget::clearMaxHold);
+    connect(saveBtn, &QPushButton::clicked, this, &MainWindow::saveImage);
+
+    connect(m_waterfall, &WaterfallWidget::doubleClicked, this, &MainWindow::onSignalDoubleClicked);
+    connect(m_spectrum, &SpectrumWidget::doubleClicked, this, &MainWindow::onSignalDoubleClicked);
+    connect(m_listenFreqSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            &MainWindow::onListenFrequencyEdited);
+    connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onModeChanged);
+    connect(m_volumeSlider, &QSlider::valueChanged, this, &MainWindow::onVolumeChanged);
+    connect(m_squelchSlider, &QSlider::valueChanged, this, &MainWindow::onSquelchChanged);
+    connect(m_sweepButton, &QPushButton::clicked, this, &MainWindow::backToSweep);
+
+    connect(m_spectrum, &SpectrumWidget::hovered, this, [this](double hz, float db) {
+        m_hoverLabel->setText(std::isnan(hz) ? QString()
+                                             : tr("%1 MHz   %2 dB").arg(plot::formatMHz(hz, plot::mhzDecimals(m_lastBinHz) + 1))
+                                                   .arg(db, 0, 'f', 1));
+    });
+    connect(m_waterfall, &WaterfallWidget::hovered, this, [this](double hz, float db, double ago) {
+        m_hoverLabel->setText(std::isnan(hz) ? QString()
+                                             : tr("%1 MHz   %2 dB   %3 s ago")
+                                                   .arg(plot::formatMHz(hz, plot::mhzDecimals(m_lastBinHz) + 1))
+                                                   .arg(db, 0, 'f', 1)
+                                                   .arg(ago, 0, 'f', 1));
+    });
+}
+
+void MainWindow::createSource(bool simulated)
+{
+    stopListening();
+    stopSource();
+    if (m_source) {
+        m_source->disconnect(this);
+        m_source->deleteLater();
+    }
+    m_source = simulated ? static_cast<SweepSource*>(new SimulatedSource(this))
+                         : static_cast<SweepSource*>(new HackRFSource(this));
+    connect(m_source, &SweepSource::sweepReady, this, &MainWindow::onSweep);
+    connect(m_source, &SweepSource::errorOccurred, this, &MainWindow::onError);
+    connect(m_source, &SweepSource::deviceInfo, m_deviceLabel, &QLabel::setText);
+    m_deviceLabel->setText(simulated ? tr("Simulated source") : tr("Not connected"));
+}
+
+SweepConfig MainWindow::currentConfig() const
+{
+    SweepConfig c;
+    c.startMHz = m_startSpin->value();
+    c.stopMHz = std::max(m_stopSpin->value(), c.startMHz + 1);
+    c.fftSize = m_binCombo->currentData().toInt();
+    c.lnaGain = m_lnaSpin->value();
+    c.vgaGain = m_vgaSpin->value();
+    c.ampEnabled = m_ampCheck->isChecked();
+    return c;
+}
+
+bool MainWindow::startSource()
+{
+    if (!m_source)
+        return false;
+    stopListening();  // the HackRF can either sweep or listen, not both
+    if (m_stopSpin->value() <= m_startSpin->value())
+        m_stopSpin->setValue(m_startSpin->value() + 1);
+    const bool ok = m_source->start(currentConfig());
+    setRunningUi(ok);
+    m_sweepCount = 0;
+    m_rateClock.restart();
+    return ok;
+}
+
+void MainWindow::stopSource()
+{
+    if (m_source)
+        m_source->stop();
+    if (m_runButton)
+        setRunningUi(false);
+}
+
+void MainWindow::setRunningUi(bool running)
+{
+    m_runButton->setText(running ? tr("Stop") : tr("Start"));
+    m_runButton->setStyleSheet(running ? "background:#7a2630; color:white; font-weight:600;"
+                                       : "background:#1f6f4a; color:white; font-weight:600;");
+    m_sourceCombo->setEnabled(!running);
+}
+
+void MainWindow::toggleRunning()
+{
+    if (isListening()) {
+        stopListening();
+        setRunningUi(false);
+    } else if (m_source && m_source->isRunning()) {
+        stopSource();
+    } else {
+        startSource();
+    }
+}
+
+void MainWindow::onSweep(double startHz, double binHz, const QVector<float>& db, int sweeps)
+{
+    m_sweepCount += sweeps;
+    m_lastStartHz = startHz;
+    m_lastBinHz = binHz;
+    m_lastRow = db;
+    m_spectrum->addRow(startHz, binHz, db);
+    m_waterfall->addRow(startHz, binHz, db);
+}
+
+void MainWindow::onError(const QString& msg)
+{
+    const bool running = isListening() || (m_source && m_source->isRunning());
+    setRunningUi(running);
+    updateListenUi();
+    statusBar()->showMessage(msg, 8000);
+    if (!running) {
+        QMessageBox::warning(this, tr("HackRF"),
+                             msg + "\n\n" + tr("Check the USB connection and permissions (udev rules on Linux), "
+                                               "or choose the Simulated source to try the UI without hardware."));
+    }
+}
+
+void MainWindow::onSourceChanged(int index)
+{
+    createSource(index == 1);
+}
+
+void MainWindow::onPresetChosen(int index)
+{
+    if (index <= 0 || index >= int(std::size(kPresets)))
+        return;
+    const QSignalBlocker b1(m_startSpin), b2(m_stopSpin);
+    m_startSpin->setValue(kPresets[index].startMHz);
+    m_stopSpin->setValue(kPresets[index].stopMHz);
+    m_restartTimer.start();
+}
+
+void MainWindow::onTuningEdited()
+{
+    // Reflect hand-edited ranges in the preset box.
+    int match = 0;
+    for (int i = 1; i < int(std::size(kPresets)); ++i)
+        if (kPresets[i].startMHz == m_startSpin->value() && kPresets[i].stopMHz == m_stopSpin->value())
+            match = i;
+    m_presetCombo->setCurrentIndex(match);
+    m_restartTimer.start();
+}
+
+void MainWindow::onGainChanged()
+{
+    if (m_source && m_source->isRunning())
+        m_source->setGains(m_lnaSpin->value(), m_vgaSpin->value(), m_ampCheck->isChecked());
+    if (isListening())
+        m_listener->setGains(m_lnaSpin->value(), m_vgaSpin->value(), m_ampCheck->isChecked());
+}
+
+// ---- Listening -------------------------------------------------------------------------------
+
+bool MainWindow::isListening() const
+{
+    return m_listener && m_listener->isRunning();
+}
+
+void MainWindow::onSignalDoubleClicked(double hz)
+{
+    if (!isListening()) {
+        // Coming from the wide sweep: guess the modulation from the band.
+        const double mhz = hz / 1e6;
+        const dsp::Mode mode = (mhz >= 87.5 && mhz <= 108.0) ? dsp::Mode::WFM
+                             : (mhz > 108.0 && mhz < 137.0)  ? dsp::Mode::AM
+                                                             : dsp::Mode::NFM;
+        const QSignalBlocker block(m_modeCombo);
+        m_modeCombo->setCurrentIndex(int(mode));
+    }
+    tuneTo(snapToSignal(hz));
+}
+
+// Moves a click onto the strongest nearby signal, since a pixel in the wide sweep can be tens of
+// kHz wide. Broadcast FM then lands on the 100 kHz channel grid.
+double MainWindow::snapToSignal(double hz) const
+{
+    const auto mode = dsp::Mode(m_modeCombo->currentIndex());
+    double best = hz;
+    if (!m_lastRow.isEmpty() && m_lastBinHz > 0) {
+        const double reach = std::max(dsp::modeBandwidthHz(mode) / 2, 1.5 * m_lastBinHz);
+        const int n = m_lastRow.size();
+        const int j0 = std::clamp(int(std::ceil((hz - reach - m_lastStartHz) / m_lastBinHz)), 0, n - 1);
+        const int j1 = std::clamp(int(std::floor((hz + reach - m_lastStartHz) / m_lastBinHz)), j0, n - 1);
+        int peak = j0;
+        for (int j = j0 + 1; j <= j1; ++j)
+            if (m_lastRow[j] > m_lastRow[peak]) peak = j;
+        best = m_lastStartHz + peak * m_lastBinHz;
+    }
+    const double grid = mode == dsp::Mode::WFM ? 100e3 : 100.0;
+    return std::round(best / grid) * grid;
+}
+
+void MainWindow::tuneTo(double hz)
+{
+    if (m_sourceCombo->currentIndex() == 1) {
+        statusBar()->showMessage(tr("Listening needs the HackRF: choose \"HackRF One\" under Device."), 8000);
+        return;
+    }
+    hz = std::clamp(hz, 1e6, 6000e6);
+    if (!m_listener) {
+        m_listener = new HackRFListener(this);
+        connect(m_listener, &SweepSource::sweepReady, this, &MainWindow::onSweep);
+        connect(m_listener, &SweepSource::errorOccurred, this, &MainWindow::onError);
+        onVolumeChanged(m_volumeSlider->value());
+        onSquelchChanged(m_squelchSlider->value());
+    }
+    m_listener->setMode(dsp::Mode(m_modeCombo->currentIndex()));
+    m_listener->setFrequency(hz);
+    {
+        const QSignalBlocker block(m_listenFreqSpin);
+        m_listenFreqSpin->setValue(hz / 1e6);
+    }
+
+    if (!m_listener->isRunning()) {
+        m_restartTimer.stop();
+        if (m_source)
+            m_source->stop();  // the HackRF can either sweep or listen, not both
+        if (!m_listener->start(currentConfig())) {
+            setRunningUi(false);
+            updateListenUi();
+            return;
+        }
+        m_sweepCount = 0;
+        m_rateClock.restart();
+    }
+    setRunningUi(true);
+    updateMarkers();
+    updateListenUi();
+    statusBar()->showMessage(tr("Listening to %1 MHz").arg(hz / 1e6, 0, 'f', 4), 4000);
+}
+
+void MainWindow::stopListening()
+{
+    if (m_listener)
+        m_listener->stop();
+    if (m_spectrum) {
+        updateMarkers();
+        updateListenUi();
+    }
+}
+
+void MainWindow::backToSweep()
+{
+    stopListening();
+    startSource();
+}
+
+void MainWindow::onListenFrequencyEdited()
+{
+    tuneTo(m_listenFreqSpin->value() * 1e6);
+}
+
+void MainWindow::onModeChanged(int index)
+{
+    if (m_listener)
+        m_listener->setMode(dsp::Mode(index));
+    updateMarkers();
+}
+
+void MainWindow::onVolumeChanged(int value)
+{
+    const float v = value / 100.0f;
+    if (m_listener)
+        m_listener->setVolume(v * v);  // roughly even loudness steps
+}
+
+void MainWindow::onSquelchChanged(int value)
+{
+    const bool off = value <= m_squelchSlider->minimum();
+    m_squelchLabel->setText(off ? tr("Off") : tr("%1 dB").arg(value));
+    if (m_listener)
+        m_listener->setSquelch(off ? dsp::Receiver::kSquelchOff : float(value));
+}
+
+void MainWindow::updateMeter()
+{
+    const int v = isListening() ? int(std::lround(std::clamp(m_listener->signalDb(), -100.0f, 0.0f))) : -100;
+    if (m_signalBar->value() != v)
+        m_signalBar->setValue(v);
+}
+
+void MainWindow::updateMarkers()
+{
+    if (isListening()) {
+        const double bw = dsp::modeBandwidthHz(m_listener->mode());
+        m_spectrum->setMarker(m_listener->frequency(), bw);
+        m_waterfall->setMarker(m_listener->frequency(), bw);
+    } else {
+        const double none = std::numeric_limits<double>::quiet_NaN();
+        m_spectrum->setMarker(none, 0);
+        m_waterfall->setMarker(none, 0);
+    }
+}
+
+void MainWindow::updateListenUi()
+{
+    m_sweepButton->setEnabled(isListening());
+}
+
+void MainWindow::onLevelsChanged()
+{
+    const float top = float(m_refSpin->value());
+    const float bottom = top - float(m_rangeSpin->value());
+    m_spectrum->setLevels(bottom, top);
+    m_waterfall->setLevels(bottom, top);
+}
+
+void MainWindow::autoLevel()
+{
+    if (m_lastRow.isEmpty())
+        return;
+    QVector<float> s = m_lastRow;
+    std::sort(s.begin(), s.end());
+    const float noise = s[s.size() / 5];  // 20th percentile ≈ noise floor
+    const float peak = s.last();
+    const int top = int(std::ceil((peak + 5.f) / 5.f) * 5.f);
+    const int bottom = int(std::floor((noise - 5.f) / 5.f) * 5.f);
+    m_refSpin->setValue(top);
+    m_rangeSpin->setValue(std::clamp(top - bottom, 20, 150));
+}
+
+void MainWindow::saveImage()
+{
+    const QString def = QString("waterfall_%1-%2MHz_%3.png")
+                            .arg(m_startSpin->value())
+                            .arg(m_stopSpin->value())
+                            .arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss"));
+    const QString path = QFileDialog::getSaveFileName(this, tr("Save waterfall"), def, tr("PNG image (*.png)"));
+    if (path.isEmpty())
+        return;
+    // Save spectrum + waterfall together as they appear on screen.
+    QWidget* plots = centralWidget();
+    if (!plots->grab().save(path))
+        QMessageBox::warning(this, tr("Save failed"), tr("Could not write %1").arg(path));
+}
+
+void MainWindow::updateRate()
+{
+    const double secs = m_rateClock.restart() / 1000.0;
+    if (isListening() && secs > 0) {
+        m_rateLabel->setText(tr("Listening · %1 MHz around the signal · %2 kHz bins · %3 rows/s")
+                                 .arg(HackRFListener::kSampleRate / 1e6, 0, 'g', 3)
+                                 .arg(m_lastBinHz / 1e3, 0, 'g', 3)
+                                 .arg(m_sweepCount / secs, 0, 'f', 1));
+        m_sweepCount = 0;
+        return;
+    }
+    if (!m_source || !m_source->isRunning() || secs <= 0) {
+        m_rateLabel->clear();
+        return;
+    }
+    m_rateLabel->setText(tr("%1 sweeps/s · %2 bins · %3 kHz bins")
+                             .arg(m_sweepCount / secs, 0, 'f', 1)
+                             .arg(m_lastRow.size())
+                             .arg(m_lastBinHz / 1e3, 0, 'g', 4));
+    m_sweepCount = 0;
+}
+
+void MainWindow::loadSettings()
+{
+    QSettings s;
+    const QSignalBlocker blockers[] = {QSignalBlocker(m_startSpin), QSignalBlocker(m_stopSpin),
+                                       QSignalBlocker(m_binCombo), QSignalBlocker(m_sourceCombo)};
+    m_startSpin->setValue(s.value("startMHz", 88).toInt());
+    m_stopSpin->setValue(s.value("stopMHz", 108).toInt());
+    const int fft = s.value("fftSize", 512).toInt();
+    m_binCombo->setCurrentIndex(std::max(0, m_binCombo->findData(fft)));
+    m_lnaSpin->setValue(s.value("lna", 16).toInt());
+    m_vgaSpin->setValue(s.value("vga", 20).toInt());
+    m_ampCheck->setChecked(s.value("amp", false).toBool());
+    m_refSpin->setValue(s.value("refDb", -20).toInt());
+    m_rangeSpin->setValue(s.value("rangeDb", 80).toInt());
+    m_avgCheck->setChecked(s.value("average", true).toBool());
+    m_holdCheck->setChecked(s.value("maxHold", false).toBool());
+    m_sourceCombo->setCurrentIndex(s.value("source", 0).toInt() == 1 ? 1 : 0);
+    {
+        const QSignalBlocker b1(m_listenFreqSpin), b2(m_modeCombo);
+        m_listenFreqSpin->setValue(s.value("listenMHz", 100.1).toDouble());
+        m_modeCombo->setCurrentIndex(std::clamp(s.value("listenMode", 0).toInt(), 0, 2));
+    }
+    m_volumeSlider->setValue(s.value("volume", 60).toInt());
+    m_squelchSlider->setValue(s.value("squelch", -100).toInt());
+    restoreGeometry(s.value("geometry").toByteArray());
+    restoreState(s.value("windowState").toByteArray());
+
+    int match = 0;
+    for (int i = 1; i < int(std::size(kPresets)); ++i)
+        if (kPresets[i].startMHz == m_startSpin->value() && kPresets[i].stopMHz == m_stopSpin->value())
+            match = i;
+    m_presetCombo->setCurrentIndex(match);
+    m_spectrum->setAveraging(m_avgCheck->isChecked());
+    m_spectrum->setMaxHold(m_holdCheck->isChecked());
+}
+
+void MainWindow::saveSettings() const
+{
+    QSettings s;
+    s.setValue("startMHz", m_startSpin->value());
+    s.setValue("stopMHz", m_stopSpin->value());
+    s.setValue("fftSize", m_binCombo->currentData().toInt());
+    s.setValue("lna", m_lnaSpin->value());
+    s.setValue("vga", m_vgaSpin->value());
+    s.setValue("amp", m_ampCheck->isChecked());
+    s.setValue("refDb", m_refSpin->value());
+    s.setValue("rangeDb", m_rangeSpin->value());
+    s.setValue("average", m_avgCheck->isChecked());
+    s.setValue("maxHold", m_holdCheck->isChecked());
+    s.setValue("source", m_sourceCombo->currentIndex());
+    s.setValue("listenMHz", m_listenFreqSpin->value());
+    s.setValue("listenMode", m_modeCombo->currentIndex());
+    s.setValue("volume", m_volumeSlider->value());
+    s.setValue("squelch", m_squelchSlider->value());
+    s.setValue("geometry", saveGeometry());
+    s.setValue("windowState", saveState());
+}
+
+void MainWindow::closeEvent(QCloseEvent* e)
+{
+    saveSettings();
+    stopListening();
+    stopSource();
+    e->accept();
+}

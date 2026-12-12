@@ -1,0 +1,19 @@
+{
+  "version": "0.2.1",
+  "defaults": {},
+  "configurations": [
+    {
+      "type": "default",
+      "project": "CMakeLists.txt",
+      "projectTarget": "hackrf_waterfall.exe",
+      "name": "hackrf_waterfall.exe (HackRF)"
+    },
+    {
+      "type": "default",
+      "project": "CMakeLists.txt",
+      "projectTarget": "hackrf_waterfall.exe",
+      "name": "hackrf_waterfall.exe (demo, no hardware)",
+      "args": [ "--demo" ]
+    }
+  ]
+}

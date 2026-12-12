@@ -1,0 +1,14 @@
+# Build output
+out/
+build/
+vcpkg_installed/
+CMakeUserPresets.json
+
+# Visual Studio caches (keep the launch targets)
+.vs/*
+!.vs/launch.vs.json
+
+# OS / editor junk
+Thumbs.db
+.DS_Store
+*.user
