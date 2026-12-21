@@ -124,14 +124,18 @@ add_executable(hackrf_waterfall WIN32
   src/main.cpp
   src/mainwindow.cpp        src/mainwindow.h
   src/hackrfsource.cpp      src/hackrfsource.h
+  src/hackrfstream.cpp      src/hackrfstream.h
   src/hackrflistener.cpp    src/hackrflistener.h
+  src/blescanner.cpp        src/blescanner.h
+  src/bleview.cpp           src/bleview.h
   src/audiooutput.cpp       src/audiooutput.h
   src/simulatedsource.cpp   src/simulatedsource.h
   src/spectrumwidget.cpp    src/spectrumwidget.h
   src/waterfallwidget.cpp   src/waterfallwidget.h
-  src/sweepsource.h src/dsp.h src/demod.h src/plotutil.h
+  src/sweepsource.h src/dsp.h src/demod.h src/ble.h src/channels.h src/plotutil.h
 )
-set_source_files_properties(src/hackrflistener.cpp PROPERTIES COMPILE_OPTIONS "${FAST_DSP_FLAGS}")
+set_source_files_properties(src/hackrfstream.cpp src/hackrflistener.cpp src/blescanner.cpp
+                            PROPERTIES COMPILE_OPTIONS "${FAST_DSP_FLAGS}")
 target_include_directories(hackrf_waterfall PRIVATE "${MINIAUDIO_INCLUDE_DIR}")
 target_link_libraries(hackrf_waterfall PRIVATE Qt${QT_VERSION_MAJOR}::Widgets ${HACKRF_TARGET})
 if(NOT WIN32)
@@ -166,4 +170,9 @@ if(BUILD_TESTS)
   add_executable(demod_test tests/demod_test.cpp)
   target_compile_options(demod_test PRIVATE ${FAST_DSP_FLAGS})
   add_test(NAME demod_test COMMAND demod_test)
+  add_executable(ble_test tests/ble_test.cpp)
+  target_compile_options(ble_test PRIVATE ${FAST_DSP_FLAGS})
+  add_test(NAME ble_test COMMAND ble_test)
+  add_executable(channels_test tests/channels_test.cpp)
+  add_test(NAME channels_test COMMAND channels_test)
 endif()

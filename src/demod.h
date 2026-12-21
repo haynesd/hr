@@ -123,7 +123,7 @@ public:
             decBq_.setup(b, 4);
             chanRate_ = 240e3;
             fmScale_ = float(chanRate_ / (2.0 * kPi * 75e3));         // 75 kHz deviation -> 1.0
-            deemph_ = float(std::exp(-1.0 / (chanRate_ * 75e-6)));    // 75 us (Americas, Korea)
+            setDeemphasis(deemphTau_);
             audio_.setup(lowpassTaps(chanRate_, 15e3, 18.5e3), 5);    // drops the 19 kHz pilot
         } else {
             // Stage B, 960 kHz -> 48 kHz, then a sharp channel filter at 48 kHz.
@@ -153,6 +153,15 @@ public:
         stepRe_ = std::cos(w);
         stepIm_ = std::sin(w);
     }
+
+    // Wide FM de-emphasis time constant: 50 us (Europe, Middle East, Africa, most of Asia)
+    // or 75 us (Americas, South Korea). Keeps filter state, so it can change while playing.
+    void setDeemphasis(double tauSeconds)
+    {
+        deemphTau_ = tauSeconds;
+        deemph_ = float(std::exp(-1.0 / (240e3 * tauSeconds)));  // applied at the 240 kHz WFM rate
+    }
+    double deemphasis() const { return deemphTau_; }
 
     void setSquelch(float db) { squelchDb_ = db; }
     float channelDb() const { return powerDb_; }  // smoothed channel power, dBFS
@@ -273,6 +282,7 @@ private:
     double phRe_ = 1, phIm_ = 0, stepRe_ = 1, stepIm_ = 0;
     FirDecimator decAi_, decAq_, decBi_, decBq_, chanI_, chanQ_, audio_;
     std::vector<float> mixI_, mixQ_, aI_, aQ_, bI_, bQ_, cI_, cQ_, dem_;
+    double deemphTau_ = 75e-6;
     float fmScale_ = 1, deemph_ = 0, deemphY_ = 0;
     float prevI_ = 0, prevQ_ = 0, dcX_ = 0, dcY_ = 0, carrier_ = 0;
     float powerDb_ = -120.0f, squelchDb_ = kSquelchOff;

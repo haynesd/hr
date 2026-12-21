@@ -6,9 +6,12 @@
 #include <QTimer>
 #include <QVector>
 
+class BleScanner;
+class BleView;
 class HackRFListener;
 class QCheckBox;
 class QComboBox;
+class QDockWidget;
 class QDoubleSpinBox;
 class QLabel;
 class QProgressBar;
@@ -44,14 +47,20 @@ private slots:
     void onModeChanged(int index);
     void onVolumeChanged(int value);
     void onSquelchChanged(int value);
+    void onDeemphasisChanged();
     void updateMeter();
     void backToSweep();
+    void toggleBleScan();
+    void onBleChannelChanged();
 
 private:
     void tuneTo(double hz);
     double snapToSignal(double hz) const;
-    void stopListening();
+    QString channelName(double hz) const;
+    void stopStreaming();  // stops listening and BLE scanning
     bool isListening() const;
+    bool isBleScanning() const;
+    bool isStreaming() const { return isListening() || isBleScanning(); }
     void updateMarkers();
     void updateListenUi();
     void buildUi();
@@ -64,6 +73,7 @@ private:
     void saveSettings() const;
 
     SweepSource* m_source = nullptr;
+    bool m_demoLaunch = false;  // started with --demo
 
     SpectrumWidget* m_spectrum = nullptr;
     WaterfallWidget* m_waterfall = nullptr;
@@ -90,12 +100,22 @@ private:
     HackRFListener* m_listener = nullptr;
     QDoubleSpinBox* m_listenFreqSpin = nullptr;
     QComboBox* m_modeCombo = nullptr;
+    QLabel* m_channelLabel = nullptr;
+    QComboBox* m_deemphCombo = nullptr;  // item data: time constant in µs
     QSlider* m_volumeSlider = nullptr;
     QSlider* m_squelchSlider = nullptr;
     QLabel* m_squelchLabel = nullptr;
     QProgressBar* m_signalBar = nullptr;
     QPushButton* m_sweepButton = nullptr;
     QTimer m_meterTimer;
+
+    // Bluetooth LE
+    BleScanner* m_ble = nullptr;
+    BleView* m_bleView = nullptr;
+    QDockWidget* m_bleDock = nullptr;
+    QComboBox* m_bleChannelCombo = nullptr;
+    QPushButton* m_bleButton = nullptr;
+    int m_blePacketsSinceRate = 0;
 
     QTimer m_restartTimer;  // debounces retunes while the user is typing
     QTimer m_rateTimer;

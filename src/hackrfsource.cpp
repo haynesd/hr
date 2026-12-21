@@ -29,6 +29,22 @@ void hackrfReleaseLibrary()
 HackRFSource::HackRFSource(QObject* parent) : SweepSource(parent)
 {
     m_libOk = hackrfAcquireLibrary();
+
+    // On older firmware the sweep start is timing-sensitive: straight after a session of normal
+    // streaming (listening, Bluetooth) the radio sometimes keeps streaming plain samples and never
+    // sends sweep blocks. If no sweep block arrives soon after starting, start again.
+    m_watchdog.setSingleShot(true);
+    m_watchdog.setInterval(700);
+    connect(&m_watchdog, &QTimer::timeout, this, [this] {
+        if (!m_device || m_gotSweepData.load())
+            return;
+        if (m_retries < 3) {
+            ++m_retries;
+            startDevice(m_cfg);
+        } else {
+            emit errorOccurred(tr("The HackRF isn't sending sweep data. Try Stop/Start, or unplug and reconnect it."));
+        }
+    });
 }
 
 HackRFSource::~HackRFSource()
@@ -47,6 +63,13 @@ bool HackRFSource::check(int rc, const char* what)
 }
 
 bool HackRFSource::start(const SweepConfig& cfg)
+{
+    m_cfg = cfg;
+    m_retries = 0;
+    return startDevice(cfg);
+}
+
+bool HackRFSource::startDevice(const SweepConfig& cfg)
 {
     stop();
     if (!m_libOk) {
@@ -119,6 +142,7 @@ bool HackRFSource::start(const SweepConfig& cfg)
 #endif
 
     m_stopping = false;
+    m_gotSweepData = false;
     m_device = dev;
     const char* failedCall = nullptr;
     if (modernSweep) {
@@ -150,11 +174,13 @@ bool HackRFSource::start(const SweepConfig& cfg)
         check(rc, failedCall);
         return false;
     }
+    m_watchdog.start();
     return true;
 }
 
 void HackRFSource::stop()
 {
+    m_watchdog.stop();
     if (!m_device)
         return;
     m_stopping = true;
@@ -181,6 +207,8 @@ int HackRFSource::handleTransfer(hackrf_transfer* transfer)
 {
     if (m_stopping.load(std::memory_order_relaxed))
         return -1;
+    if (transfer->valid_length >= 2 && transfer->buffer[0] == 0x7F && transfer->buffer[1] == 0x7F)
+        m_gotSweepData.store(true, std::memory_order_relaxed);  // a sweep block header
     m_assembler.processTransfer(transfer->buffer, size_t(std::max(0, transfer->valid_length)),
                                 [this](const std::vector<float>& row) { onSweep(row); });
     return 0;

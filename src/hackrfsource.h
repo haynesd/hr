@@ -3,6 +3,7 @@
 #include "sweepsource.h"
 
 #include <QElapsedTimer>
+#include <QTimer>
 #include <atomic>
 #include <vector>
 
@@ -27,6 +28,7 @@ public:
     void setGains(int lnaGain, int vgaGain, bool ampEnabled) override;
 
 private:
+    bool startDevice(const SweepConfig& cfg);
     static int rxCallback(hackrf_transfer* transfer);
     int handleTransfer(hackrf_transfer* transfer);
     void onSweep(const std::vector<float>& row);
@@ -35,6 +37,10 @@ private:
     hackrf_device* m_device = nullptr;
     std::atomic<bool> m_stopping{false};
     bool m_libOk = false;
+    SweepConfig m_cfg;
+    QTimer m_watchdog;  // restarts the sweep if no sweep blocks arrive (see constructor)
+    int m_retries = 0;
+    std::atomic<bool> m_gotSweepData{false};
 
     // Touched only by the USB thread while streaming.
     dsp::SweepAssembler m_assembler;

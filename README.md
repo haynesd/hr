@@ -49,7 +49,7 @@ Needs the "Desktop development with C++" workload (includes CMake and vcpkg). Th
 Command line (from a "x64 Native Tools" prompt with `VCPKG_ROOT` set):
 `cmake --preset x64-release && cmake --build --preset x64-release`.
 
-Run the DSP test with `ctest --test-dir build` (no hardware or Qt needed).
+Run the DSP tests with `ctest --test-dir build` (no hardware or Qt needed).
 
 ## Listening
 
@@ -60,11 +60,36 @@ display becomes a live 4.8 MHz view around the signal with a marker showing the 
 double-clicking inside that view retunes instantly. **Back to sweep** (or changing the sweep range)
 returns to the wide view.
 
-- Modes: wide FM (broadcast, 75 µs de-emphasis), narrow FM (two-way radio), AM (airband). A mode is
+- Modes: wide FM (broadcast; de-emphasis selectable: 50 µs for Europe/Middle East/Asia, 75 µs for
+  the Americas/Korea), narrow FM (two-way radio), AM (airband). A mode is
   picked from the band when you double-click from the sweep; change it in the Listen box.
+- Push-to-talk radios: presets for FRS/GMRS, PMR446, MURS/marine/NOAA VHF and CB sweep with 4.9 kHz
+  bins so neighbouring channels show separately. Double-clicking a signal on a known channel tunes
+  exactly to it, picks the mode (CB is AM, the rest narrow FM) and shows its name, e.g. "FRS/GMRS 1"
+  (channel plans in `src/channels.h`). Walkie-talkies only transmit while the button is held, so
+  watch for short bursts in the waterfall, or turn on Max hold.
 - Squelch mutes the audio while the channel power is below the threshold.
 - Audio goes to the default output device via [miniaudio](https://miniaud.io/).
 - DSP lives in `src/demod.h` (pure C++, tested by `tests/demod_test.cpp`).
+
+## Bluetooth LE
+
+**Scan for devices** in the Bluetooth LE box decodes advertisements from nearby phones, watches,
+earbuds, beacons and trackers. The HackRF streams 8 MS/s around one advertising channel (37, 38 or
+39; devices advertise on all three, so any one sees them all) and a bottom panel lists each device
+heard (address, name, maker / type, signal level, packet count) plus a log of every packet with its
+raw payload. Hover a device row to see its last payload.
+
+- Decodes the LE 1M PHY on the advertising channels: GFSK demodulation, access-address search,
+  de-whitening and CRC-24 check, so only intact packets are shown.
+- Recognises common payloads: Apple (Find My, Nearby Info, AirPods, iBeacon, …), Google Fast Pair,
+  Microsoft Swift Pair, Eddystone, Tile, Samsung SmartTag, exposure notifications.
+- Not decoded: connections (data channels hop and are usually encrypted), extended-advertising
+  payloads on secondary channels, the 2M and Coded PHYs, and Bluetooth Classic.
+- Many phones use random addresses that change every ~15 minutes, so one phone can show up as
+  several rows over time.
+- At 2.4 GHz start with LNA 32 / VGA 24 and try the RF amp if few packets arrive.
+- DSP lives in `src/ble.h` (pure C++, tested by `tests/ble_test.cpp`).
 
 ## Hardware notes
 
@@ -101,8 +126,12 @@ the existing history.
 |---|---|
 | `src/dsp.h` | FFT + sweep-block decoding (pure C++, unit-tested) |
 | `src/hackrfsource.*` | libhackrf device control and USB callback (sweep mode) |
-| `src/hackrflistener.*` | Continuous streaming for listening; feeds the demodulator and live display |
+| `src/hackrfstream.*` | Continuous streaming base class: device control and the live spectrum display |
+| `src/hackrflistener.*` | Listening: feeds the demodulator and audio output |
 | `src/demod.h` | Filters, decimation and WFM / NFM / AM demodulation (pure C++, unit-tested) |
+| `src/blescanner.*` | Bluetooth LE scanning on an advertising channel |
+| `src/ble.h` | BLE GFSK demodulation, packet decoding and advertising-data parsing (pure C++, unit-tested) |
+| `src/bleview.*` | BLE device table and packet log |
 | `src/audiooutput.*` | Audio playback with a lock-free buffer |
 | `src/simulatedsource.*` | Synthetic signals for `--demo` |
 | `src/spectrumwidget.*`, `src/waterfallwidget.*` | Rendering |
