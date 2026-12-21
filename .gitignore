@@ -1,14 +1,47 @@
-# Build output
+# Build output (CMake presets build into out/; manual builds often use build*/)
 out/
 build/
+build-*/
+cmake-build-*/
 vcpkg_installed/
 CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+Testing/
+
+# Compiled files
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+*.ilk
+*.exp
 
 # Visual Studio caches (keep the launch targets)
 .vs/*
 !.vs/launch.vs.json
-
-# OS / editor junk
-Thumbs.db
-.DS_Store
 *.user
+*.suo
+
+# VS Code: keep the shared launch/tasks/extensions files, ignore personal ones
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+
+# Other editors and tools
+.idea/
+.cache/
+*.swp
+*~
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
