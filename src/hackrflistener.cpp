@@ -62,6 +62,40 @@ void HackRFListener::setSquelch(float db) { m_squelchDb = db; }
 
 void HackRFListener::setDeemphasis(double tauSeconds) { m_deemphTau = tauSeconds; }
 
+void HackRFListener::startDetection()
+{
+    ++m_detectGeneration;
+    m_detect = true;
+}
+
+void HackRFListener::cancelDetection() { m_detect = false; }
+
+// USB thread. Runs the modulation detector on this transfer if a detection is in progress.
+void HackRFListener::runDetection(const int8_t* iq, size_t n, double offset)
+{
+    if (!m_detect.load())
+        return;
+    const int gen = m_detectGeneration.load();
+    if (gen != m_detectSeen || offset != m_detectOffset) {
+        m_detector = dsp::ModulationDetector();  // fresh filters and window for the new signal
+        m_detector.setOffset(offset);
+        m_detectSeen = gen;
+        m_detectOffset = offset;
+        m_detectSamples = 0;
+    }
+    m_detectSamples += n;
+    const bool analysed = m_detector.process(iq, n);
+    const auto r = m_detector.result();
+    const bool timedOut = m_detectSamples > size_t(kDetectSeconds * kSampleRate);
+    if (!(analysed && r.decided) && !timedOut)
+        return;
+    m_detect = false;
+    QMetaObject::invokeMethod(this, [this, gen, r] {
+        if (gen == m_detectGeneration.load())  // ignore a verdict for a signal we've moved away from
+            emit detectionFinished(r.decided, r.mode, r.snrDb, r.bandwidthHz);
+    }, Qt::QueuedConnection);
+}
+
 // USB thread.
 void HackRFListener::processSamples(const int8_t* iq, size_t n)
 {
@@ -85,4 +119,6 @@ void HackRFListener::processSamples(const int8_t* iq, size_t n)
     m_rx.process(iq, n, m_audioBuf);
     m_audio.push(m_audioBuf.data(), m_audioBuf.size());
     m_signalDb = m_rx.channelDb();
+
+    runDetection(iq, n, offset);
 }

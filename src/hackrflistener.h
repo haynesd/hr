@@ -34,10 +34,23 @@ public:
     void setDeemphasis(double tauSeconds);    // wide FM: 50e-6 or 75e-6
     float signalDb() const { return m_signalDb.load(); }
 
+    // Watches the signal for up to kDetectSeconds and reports its modulation through
+    // detectionFinished(). Cancelled by cancelDetection() or a new startDetection().
+    static constexpr double kDetectSeconds = 10.0;
+    void startDetection();
+    void cancelDetection();
+    bool isDetecting() const { return m_detect.load(); }
+
+signals:
+    // decided = false if no clear verdict within kDetectSeconds (e.g. nobody transmitted).
+    void detectionFinished(bool decided, dsp::Mode mode, float snrDb, float bandwidthHz);
+
 protected:
     void processSamples(const int8_t* iq, size_t n) override;
 
 private:
+    void runDetection(const int8_t* iq, size_t n, double offset);
+
     // GUI thread
     double m_freqHz = 100.1e6;
 
@@ -47,6 +60,8 @@ private:
     std::atomic<float> m_squelchDb{dsp::Receiver::kSquelchOff};
     std::atomic<double> m_deemphTau{75e-6};
     std::atomic<float> m_signalDb{-120.0f};
+    std::atomic<bool> m_detect{false};
+    std::atomic<int> m_detectGeneration{0};  // bumped by startDetection(), so the USB thread restarts
     AudioOutput m_audio;
 
     // USB thread only while streaming
@@ -54,4 +69,8 @@ private:
     int m_rxMode = -1;
     double m_rxOffset = 0;
     std::vector<float> m_audioBuf;
+    dsp::ModulationDetector m_detector;
+    int m_detectSeen = -1;     // generation the detector was last reset for
+    double m_detectOffset = 0;
+    size_t m_detectSamples = 0;
 };

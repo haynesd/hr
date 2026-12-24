@@ -1,4 +1,5 @@
 #pragma once
+#include "demod.h"  // dsp::Mode
 #include "sweepsource.h"
 
 #include <QElapsedTimer>
@@ -8,6 +9,8 @@
 
 class BleScanner;
 class BleView;
+class DmrScanner;
+class DmrView;
 class HackRFListener;
 class QCheckBox;
 class QComboBox;
@@ -45,6 +48,7 @@ private slots:
     void onSignalDoubleClicked(double hz);
     void onListenFrequencyEdited();
     void onModeChanged(int index);
+    void onDetectionFinished(bool decided, dsp::Mode mode, float snrDb, float bandwidthHz);
     void onVolumeChanged(int value);
     void onSquelchChanged(int value);
     void onDeemphasisChanged();
@@ -52,6 +56,8 @@ private slots:
     void backToSweep();
     void toggleBleScan();
     void onBleChannelChanged();
+    void toggleDmrScan();
+    void onDmrFrequencyChanged();
 
 private:
     void tuneTo(double hz);
@@ -60,7 +66,8 @@ private:
     void stopStreaming();  // stops listening and BLE scanning
     bool isListening() const;
     bool isBleScanning() const;
-    bool isStreaming() const { return isListening() || isBleScanning(); }
+    bool isDmrScanning() const;
+    bool isStreaming() const { return isListening() || isBleScanning() || isDmrScanning(); }
     void updateMarkers();
     void updateListenUi();
     void buildUi();
@@ -101,6 +108,8 @@ private:
     QDoubleSpinBox* m_listenFreqSpin = nullptr;
     QComboBox* m_modeCombo = nullptr;
     QLabel* m_channelLabel = nullptr;
+    QCheckBox* m_autoModeCheck = nullptr;
+    QLabel* m_detectLabel = nullptr;  // last detection result
     QComboBox* m_deemphCombo = nullptr;  // item data: time constant in µs
     QSlider* m_volumeSlider = nullptr;
     QSlider* m_squelchSlider = nullptr;
@@ -116,6 +125,13 @@ private:
     QComboBox* m_bleChannelCombo = nullptr;
     QPushButton* m_bleButton = nullptr;
     int m_blePacketsSinceRate = 0;
+
+    DmrScanner* m_dmr = nullptr;
+    DmrView* m_dmrView = nullptr;
+    QDockWidget* m_dmrDock = nullptr;
+    QDoubleSpinBox* m_dmrFreqSpin = nullptr;
+    QPushButton* m_dmrButton = nullptr;
+    int m_dmrBurstsSinceRate = 0;
 
     QTimer m_restartTimer;  // debounces retunes while the user is typing
     QTimer m_rateTimer;

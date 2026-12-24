@@ -100,8 +100,71 @@ static void checkTone(const char* name, const Signal& sig, double minRms)
     CHECK(frac > 0.9, "%s: 1 kHz tone is only %.2f of the audio", name, frac);
 }
 
+// Feeds a synthetic signal to the modulation detector for up to `seconds` and returns its first
+// verdict (or the last window's result if it never decides).
+static dsp::ModulationDetector::Result detect(const Signal& sig, double seconds, double noiseSigma = 1.5)
+{
+    const double fs = Receiver::kInputRate;
+    const size_t block = 131072;
+    std::mt19937 rng(11);
+    std::normal_distribution<double> noise(0.0, noiseSigma);
+    dsp::ModulationDetector det;
+    det.setOffset(sig.offsetHz);
+    std::vector<int8_t> iq(block * 2);
+    double phase = 0;
+    for (size_t done = 0; done < size_t(fs * seconds); done += block) {
+        for (size_t k = 0; k < block; ++k) {
+            const double t = double(done + k) / fs;
+            // Two tones, like a vowel, rather than a single test tone.
+            const double m = 0.6 * std::sin(2.0 * dsp::kPi * sig.toneHz * t) + 0.4 * std::sin(2.0 * dsp::kPi * 2.7 * sig.toneHz * t);
+            double re = noise(rng), im = noise(rng);
+            if (sig.amplitude > 0) {
+                double amp = sig.amplitude, inst = sig.offsetHz;
+                if (sig.mode == Mode::AM) amp *= 1.0 + sig.param * m;
+                else inst += sig.param * m;
+                phase += 2.0 * dsp::kPi * inst / fs;
+                re += amp * std::cos(phase);
+                im += amp * std::sin(phase);
+            }
+            iq[2 * k] = int8_t(std::lround(std::clamp(re, -127.0, 127.0)));
+            iq[2 * k + 1] = int8_t(std::lround(std::clamp(im, -127.0, 127.0)));
+        }
+        if (det.process(iq.data(), block) && det.result().decided)
+            return det.result();
+    }
+    return det.result();
+}
+
+static const char* modeName(Mode m) { return m == Mode::WFM ? "WFM" : m == Mode::NFM ? "NFM" : "AM"; }
+
+static void checkDetect(const char* name, const Signal& sig, bool expectDecided, Mode expect = Mode::NFM)
+{
+    const auto r = detect(sig, 1.5);
+    std::printf("%-30s -> %-9s snr %5.1f dB, bw %6.1f kHz, am %.2f, fm %.2f\n", name,
+                r.decided ? modeName(r.mode) : "undecided", r.snrDb, r.bandwidthHz / 1e3, r.amScore, r.fmScore);
+    if (expectDecided)
+        CHECK(r.decided && r.mode == expect, "%s: expected %s", name, modeName(expect));
+    else
+        CHECK(!r.decided, "%s: expected no verdict, got %s", name, modeName(r.mode));
+}
+
 int main()
 {
+    // Modulation detection.
+    checkDetect("detect: WFM 75 kHz dev", {Mode::WFM, -500e3, 1000, 75e3, 0, 30}, true, Mode::WFM);
+    checkDetect("detect: NFM 2.5 kHz dev", {Mode::NFM, -500e3, 800, 2.5e3, 0, 20}, true, Mode::NFM);
+    checkDetect("detect: NFM 5 kHz dev", {Mode::NFM, 600e3, 800, 5e3, 0, 20}, true, Mode::NFM);
+    checkDetect("detect: AM 50% depth", {Mode::AM, -500e3, 800, 0.5, 0, 20}, true, Mode::AM);
+    checkDetect("detect: AM 30% depth", {Mode::AM, -500e3, 800, 0.3, 0, 20}, true, Mode::AM);
+    checkDetect("detect: weak NFM", {Mode::NFM, -500e3, 800, 2.5e3, 0, 0.6}, true, Mode::NFM);
+    checkDetect("detect: weak AM", {Mode::AM, -500e3, 800, 0.5, 0, 0.6}, true, Mode::AM);
+    // Like a distant NOAA station: about 12 dB above the noise in its channel.
+    checkDetect("detect: faint NFM", {Mode::NFM, -500e3, 800, 3e3, 0, 0.25}, true, Mode::NFM);
+    checkDetect("detect: faint AM", {Mode::AM, -500e3, 800, 0.5, 0, 0.25}, true, Mode::AM);
+    checkDetect("detect: idle carrier", {Mode::AM, -500e3, 800, 0.0, 0, 20}, false);
+    checkDetect("detect: faint idle carrier", {Mode::AM, -500e3, 800, 0.0, 0, 0.25}, false);
+    checkDetect("detect: noise only", {Mode::NFM, -500e3, 800, 2.5e3, 0, 0}, false);
+
     checkTone("WFM, 75 kHz dev", {Mode::WFM, -500e3, 1000, 75e3, 0, 60}, 0.2);
     checkTone("WFM, signal above LO", {Mode::WFM, 1.2e6, 1000, 50e3, 0, 60}, 0.1);
     checkTone("WFM, neighbour 400 kHz", {Mode::WFM, -500e3, 1000, 75e3, 400e3, 40}, 0.2);

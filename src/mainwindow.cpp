@@ -4,6 +4,8 @@
 #include "channels.h"
 #include "bleview.h"
 #include "demod.h"
+#include "dmrscanner.h"
+#include "dmrview.h"
 #include "hackrflistener.h"
 #include "hackrfsource.h"
 #include "plotutil.h"
@@ -55,6 +57,9 @@ const Preset kPresets[] = {
     {"Walkie-talkies: PMR446 (446–447 MHz)", 446, 447, 4096},
     {"Push-to-talk VHF: MURS, marine, NOAA (150–163 MHz)", 150, 163, 4096},
     {"CB radio (26–28 MHz)", 26, 28, 4096},
+    {"Amateur 2 m (144–148 MHz)", 144, 148, 4096},
+    {"Amateur 70 cm FM (440–450 MHz)", 440, 450, 4096},
+    {"UHF business / GMRS (450–470 MHz)", 450, 470, 4096},
     {"70 cm / 433 ISM (420–450 MHz)", 420, 450},
     {"868/915 ISM (860–930 MHz)", 860, 930},
     {"Cellular low (700–960 MHz)", 700, 960},
@@ -182,6 +187,17 @@ void MainWindow::buildUi()
                                   "marine, NOAA weather)."));
     listenForm->addRow(tr("Channel"), m_channelLabel);
     listenForm->addRow(tr("Mode"), m_modeCombo);
+    m_autoModeCheck = new QCheckBox(tr("Auto-detect AM / FM"));
+    m_autoModeCheck->setChecked(true);
+    m_autoModeCheck->setToolTip(tr("After a double-click, measure the signal and switch to AM, narrow FM or wide FM "
+                                   "to match. Waits up to %1 s for a transmission. Channels whose mode is fixed "
+                                   "(e.g. CB) skip this.").arg(HackRFListener::kDetectSeconds, 0, 'f', 0));
+    m_detectLabel = new QLabel;
+    m_detectLabel->setStyleSheet("color: #8b95a5;");
+    auto* detectRow = new QHBoxLayout;
+    detectRow->addWidget(m_autoModeCheck);
+    detectRow->addWidget(m_detectLabel, 1);
+    listenForm->addRow(QString(), detectRow);
     listenForm->addRow(tr("FM de-emph."), m_deemphCombo);
     listenForm->addRow(tr("Volume"), m_volumeSlider);
     listenForm->addRow(tr("Squelch"), squelchRow);
@@ -204,6 +220,26 @@ void MainWindow::buildUi()
     bleForm->addRow(tr("Channel"), m_bleChannelCombo);
     bleForm->addRow(m_bleButton);
     v->addWidget(bleBox);
+
+    auto* dmrBox = new QGroupBox(tr("DMR (digital two-way radio)"));
+    auto* dmrForm = new QFormLayout(dmrBox);
+    auto* dmrHint = new QLabel(tr("Decodes DMR / MOTOTRBO bursts on one channel: colour code, slot and whether each "
+                                  "burst is from the repeater or a radio. No audio (needs the AMBE+2 vocoder)."));
+    dmrHint->setWordWrap(true);
+    dmrHint->setStyleSheet("color: #8b95a5;");
+    m_dmrFreqSpin = new QDoubleSpinBox;
+    m_dmrFreqSpin->setRange(1.0, 6000.0);
+    m_dmrFreqSpin->setDecimals(4);
+    m_dmrFreqSpin->setSingleStep(0.0125);  // 12.5 kHz channel grid
+    m_dmrFreqSpin->setSuffix(" MHz");
+    m_dmrFreqSpin->setKeyboardTracking(false);
+    m_dmrFreqSpin->setValue(441.0);
+    m_dmrFreqSpin->setToolTip(tr("DMR channel centre frequency."));
+    m_dmrButton = new QPushButton(tr("Scan DMR"));
+    dmrForm->addRow(dmrHint);
+    dmrForm->addRow(tr("Frequency"), m_dmrFreqSpin);
+    dmrForm->addRow(m_dmrButton);
+    v->addWidget(dmrBox);
 
     auto* freqBox = new QGroupBox(tr("Frequency"));
     auto* freqForm = new QFormLayout(freqBox);
@@ -289,6 +325,13 @@ void MainWindow::buildUi()
     addDockWidget(Qt::BottomDockWidgetArea, m_bleDock);
     m_bleDock->hide();
 
+    m_dmrView = new DmrView;
+    m_dmrDock = new QDockWidget(tr("DMR activity"));
+    m_dmrDock->setObjectName("dmr");
+    m_dmrDock->setWidget(m_dmrView);
+    addDockWidget(Qt::BottomDockWidgetArea, m_dmrDock);
+    m_dmrDock->hide();
+
     m_rateLabel = new QLabel;
     m_hoverLabel = new QLabel;
     statusBar()->addWidget(m_hoverLabel, 1);
@@ -325,6 +368,8 @@ void MainWindow::buildUi()
     connect(m_bleButton, &QPushButton::clicked, this, &MainWindow::toggleBleScan);
     connect(m_bleChannelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MainWindow::onBleChannelChanged);
+    connect(m_dmrButton, &QPushButton::clicked, this, &MainWindow::toggleDmrScan);
+    connect(m_dmrFreqSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onDmrFrequencyChanged);
 
     connect(m_spectrum, &SpectrumWidget::hovered, this, [this](double hz, float db) {
         m_hoverLabel->setText(std::isnan(hz) ? QString()
@@ -472,6 +517,8 @@ void MainWindow::onGainChanged()
         m_listener->setGains(m_lnaSpin->value(), m_vgaSpin->value(), m_ampCheck->isChecked());
     if (isBleScanning())
         m_ble->setGains(m_lnaSpin->value(), m_vgaSpin->value(), m_ampCheck->isChecked());
+    if (isDmrScanning())
+        m_dmr->setGains(m_lnaSpin->value(), m_vgaSpin->value(), m_ampCheck->isChecked());
 }
 
 // ---- Listening -------------------------------------------------------------------------------
@@ -483,26 +530,66 @@ bool MainWindow::isListening() const
 
 void MainWindow::onSignalDoubleClicked(double hz)
 {
-    if (!isListening()) {
-        // Coming from the wide sweep: guess the modulation from the band.
-        const double mhz = hz / 1e6;
-        const dsp::Mode mode = (mhz >= 87.5 && mhz <= 108.0)  ? dsp::Mode::WFM
-                             : (mhz > 108.0 && mhz < 137.0)   ? dsp::Mode::AM
-                             : (mhz >= 26.9 && mhz <= 27.45)  ? dsp::Mode::AM  // CB
-                                                              : dsp::Mode::NFM;
+    // First guess at the modulation: the band's usual mode (broadcast FM, airband AM, ...), or
+    // narrow FM for an unknown band when coming from the sweep.
+    const channels::Band* band = channels::bandAt(hz);
+    if (band || !isListening()) {
         const QSignalBlocker block(m_modeCombo);
-        m_modeCombo->setCurrentIndex(int(mode));
+        m_modeCombo->setCurrentIndex(int(band ? band->mode : dsp::Mode::NFM));
     }
     double target = snapToSignal(hz);
-    // If the signal sits on a known push-to-talk channel, tune exactly to it with its mode. The
-    // tolerance covers the display's bin width but stays under half the tightest channel spacing.
+    // On a known channel, tune exactly to it with its mode. The tolerance covers the display's bin
+    // width but stays under half the tightest channel spacing. Otherwise use the band's grid.
     const double tolerance = std::min(6e3, 2e3 + m_lastBinHz / 2);
-    if (const channels::Channel* c = channels::nearest(target, tolerance)) {
-        target = c->hz;
+    const channels::Channel* channel = channels::nearest(target, tolerance);
+    if (channel) {
+        target = channel->hz;
         const QSignalBlocker block(m_modeCombo);
-        m_modeCombo->setCurrentIndex(int(c->mode));
+        m_modeCombo->setCurrentIndex(int(channel->mode));
+    } else if (const channels::Band* b = channels::bandAt(target)) {
+        target = b->snap(target);
     }
     tuneTo(target);
+    if (!isListening())
+        return;
+
+    // A channel's mode is fixed by its service; anywhere else, check what the signal really is.
+    if (channel || !m_autoModeCheck->isChecked()) {
+        m_listener->cancelDetection();
+        m_detectLabel->setText(channel ? tr("(set by channel)") : QString());
+    } else {
+        m_listener->startDetection();
+        m_detectLabel->setText(tr("listening…"));
+    }
+}
+
+void MainWindow::onDetectionFinished(bool decided, dsp::Mode mode, float snrDb, float bandwidthHz)
+{
+    if (!isListening())
+        return;
+    if (!decided) {
+        m_detectLabel->setText(tr("no clear signal"));
+        statusBar()->showMessage(tr("Couldn't tell the modulation: no clear transmission within %1 s. Staying on %2.")
+                                     .arg(HackRFListener::kDetectSeconds, 0, 'f', 0)
+                                     .arg(m_modeCombo->currentText()),
+                                 8000);
+        return;
+    }
+    const bool changed = int(mode) != m_modeCombo->currentIndex();
+    if (changed) {
+        const QSignalBlocker block(m_modeCombo);
+        m_modeCombo->setCurrentIndex(int(mode));
+        m_listener->setMode(mode);
+        updateMarkers();
+    }
+    const QString name = m_modeCombo->itemText(int(mode));
+    m_detectLabel->setText(tr("%1, %2 dB").arg(name.section(' ', 0, 1)).arg(snrDb, 0, 'f', 0));
+    statusBar()->showMessage(tr("Detected %1 (%2 dB above the noise, %3 kHz wide)%4")
+                                 .arg(name)
+                                 .arg(snrDb, 0, 'f', 0)
+                                 .arg(bandwidthHz / 1e3, 0, 'f', 1)
+                                 .arg(changed ? tr(" — switched mode") : QString()),
+                             8000);
 }
 
 // Moves a click onto the strongest nearby signal, since a pixel in the wide sweep can be tens of
@@ -536,6 +623,7 @@ void MainWindow::tuneTo(double hz)
         m_listener = new HackRFListener(this);
         connect(m_listener, &SweepSource::sweepReady, this, &MainWindow::onSweep);
         connect(m_listener, &SweepSource::errorOccurred, this, &MainWindow::onError);
+        connect(m_listener, &HackRFListener::detectionFinished, this, &MainWindow::onDetectionFinished);
         onVolumeChanged(m_volumeSlider->value());
         onSquelchChanged(m_squelchSlider->value());
         onDeemphasisChanged();
@@ -553,6 +641,8 @@ void MainWindow::tuneTo(double hz)
             m_source->stop();  // the HackRF can do one thing at a time
         if (m_ble)
             m_ble->stop();
+        if (m_dmr)
+            m_dmr->stop();
         if (!m_listener->start(currentConfig())) {
             setRunningUi(false);
             updateListenUi();
@@ -571,11 +661,14 @@ void MainWindow::tuneTo(double hz)
                              4000);
 }
 
-// The push-to-talk channel at hz, e.g. "FRS/GMRS 1", or empty if it isn't on one.
+// The channel at hz (e.g. "FRS/GMRS 1"), else the band it's in (e.g. "2 m amateur band"), else empty.
 QString MainWindow::channelName(double hz) const
 {
-    const channels::Channel* c = channels::nearest(hz, 500.0);
-    return c ? QString::fromStdString(channels::label(*c)) : QString();
+    if (const channels::Channel* c = channels::nearest(hz, 500.0))
+        return QString::fromStdString(channels::label(*c));
+    if (const channels::Band* b = channels::bandAt(hz))
+        return QString::fromLatin1(b->name);
+    return QString();
 }
 
 void MainWindow::stopStreaming()
@@ -584,6 +677,8 @@ void MainWindow::stopStreaming()
         m_listener->stop();
     if (m_ble)
         m_ble->stop();
+    if (m_dmr)
+        m_dmr->stop();
     if (m_spectrum) {
         updateMarkers();
         updateListenUi();
@@ -598,13 +693,21 @@ void MainWindow::backToSweep()
 
 void MainWindow::onListenFrequencyEdited()
 {
+    if (m_listener)
+        m_listener->cancelDetection();  // a typed frequency keeps the chosen mode
+    m_detectLabel->clear();
     tuneTo(m_listenFreqSpin->value() * 1e6);
 }
 
 void MainWindow::onModeChanged(int index)
 {
-    if (m_listener)
+    if (m_listener) {
         m_listener->setMode(dsp::Mode(index));
+        if (m_listener->isDetecting()) {  // the user's choice wins over detection
+            m_listener->cancelDetection();
+            m_detectLabel->clear();
+        }
+    }
     updateMarkers();
 }
 
@@ -645,6 +748,9 @@ void MainWindow::updateMarkers()
     } else if (isBleScanning()) {
         m_spectrum->setMarker(m_ble->channelHz(), 2e6);
         m_waterfall->setMarker(m_ble->channelHz(), 2e6);
+    } else if (isDmrScanning()) {
+        m_spectrum->setMarker(m_dmr->frequency(), 12.5e3);
+        m_waterfall->setMarker(m_dmr->frequency(), 12.5e3);
     } else {
         const double none = std::numeric_limits<double>::quiet_NaN();
         m_spectrum->setMarker(none, 0);
@@ -656,6 +762,7 @@ void MainWindow::updateListenUi()
 {
     m_sweepButton->setEnabled(isStreaming());
     m_bleButton->setText(isBleScanning() ? tr("Stop scan (back to sweep)") : tr("Scan for devices"));
+    m_dmrButton->setText(isDmrScanning() ? tr("Stop scan (back to sweep)") : tr("Scan DMR"));
 }
 
 // ---- Bluetooth LE ----------------------------------------------------------------------------
@@ -689,6 +796,8 @@ void MainWindow::toggleBleScan()
         m_source->stop();  // the HackRF can do one thing at a time
     if (m_listener)
         m_listener->stop();
+    if (m_dmr)
+        m_dmr->stop();
     m_ble->setChannel(m_bleChannelCombo->currentData().toInt());
     const bool ok = m_ble->start(currentConfig());
     setRunningUi(ok);
@@ -708,6 +817,60 @@ void MainWindow::onBleChannelChanged()
     if (!m_ble)
         return;
     m_ble->setChannel(m_bleChannelCombo->currentData().toInt());
+    updateMarkers();
+}
+
+// ---- DMR -------------------------------------------------------------------------------------
+
+bool MainWindow::isDmrScanning() const
+{
+    return m_dmr && m_dmr->isRunning();
+}
+
+void MainWindow::toggleDmrScan()
+{
+    if (isDmrScanning()) {
+        backToSweep();
+        return;
+    }
+    if (m_sourceCombo->currentIndex() == 1) {
+        statusBar()->showMessage(tr("DMR scanning needs the HackRF: choose \"HackRF One\" under Device."), 8000);
+        return;
+    }
+    if (!m_dmr) {
+        m_dmr = new DmrScanner(this);
+        connect(m_dmr, &SweepSource::sweepReady, this, &MainWindow::onSweep);
+        connect(m_dmr, &SweepSource::errorOccurred, this, &MainWindow::onError);
+        connect(m_dmr, &DmrScanner::burstsReceived, this, [this](const std::vector<dmr::Burst>& bursts) {
+            m_dmrBurstsSinceRate += int(bursts.size());
+            m_dmrView->addBursts(bursts);
+        });
+    }
+    m_restartTimer.stop();
+    if (m_source)
+        m_source->stop();  // the HackRF can do one thing at a time
+    if (m_listener)
+        m_listener->stop();
+    if (m_ble)
+        m_ble->stop();
+    m_dmr->setFrequency(m_dmrFreqSpin->value() * 1e6);
+    const bool ok = m_dmr->start(currentConfig());
+    setRunningUi(ok);
+    m_sweepCount = 0;
+    m_dmrBurstsSinceRate = 0;
+    m_rateClock.restart();
+    if (ok) {
+        m_dmrDock->show();
+        statusBar()->showMessage(tr("Scanning DMR at %1 MHz").arg(m_dmr->frequency() / 1e6, 0, 'f', 4), 4000);
+    }
+    updateMarkers();
+    updateListenUi();
+}
+
+void MainWindow::onDmrFrequencyChanged()
+{
+    if (m_dmr)
+        m_dmr->setFrequency(m_dmrFreqSpin->value() * 1e6);
     updateMarkers();
 }
 
@@ -769,6 +932,15 @@ void MainWindow::updateRate()
         m_sweepCount = 0;
         return;
     }
+    if (isDmrScanning() && secs > 0) {
+        m_rateLabel->setText(tr("DMR · %1 MHz · %2 bursts/s · %3 total")
+                                 .arg(m_dmr->frequency() / 1e6, 0, 'f', 4)
+                                 .arg(m_dmrBurstsSinceRate / secs, 0, 'f', 1)
+                                 .arg(m_dmrView->burstCount()));
+        m_dmrBurstsSinceRate = 0;
+        m_sweepCount = 0;
+        return;
+    }
     if (!m_source || !m_source->isRunning() || secs <= 0) {
         m_rateLabel->clear();
         return;
@@ -803,7 +975,12 @@ void MainWindow::loadSettings()
         m_modeCombo->setCurrentIndex(std::clamp(s.value("listenMode", 0).toInt(), 0, 2));
     }
     m_deemphCombo->setCurrentIndex(s.value("deemphasisUs", 75).toInt() == 50 ? 1 : 0);
+    m_autoModeCheck->setChecked(s.value("autoDetectMode", true).toBool());
     m_bleChannelCombo->setCurrentIndex(std::clamp(s.value("bleChannel", 37).toInt() - 37, 0, 2));
+    {
+        const QSignalBlocker b(m_dmrFreqSpin);
+        m_dmrFreqSpin->setValue(s.value("dmrMHz", 441.0).toDouble());
+    }
     m_volumeSlider->setValue(s.value("volume", 60).toInt());
     m_squelchSlider->setValue(s.value("squelch", -100).toInt());
     restoreGeometry(s.value("geometry").toByteArray());
@@ -836,7 +1013,9 @@ void MainWindow::saveSettings() const
     s.setValue("listenMHz", m_listenFreqSpin->value());
     s.setValue("listenMode", m_modeCombo->currentIndex());
     s.setValue("deemphasisUs", m_deemphCombo->currentData().toInt());
+    s.setValue("autoDetectMode", m_autoModeCheck->isChecked());
     s.setValue("bleChannel", m_bleChannelCombo->currentData().toInt());
+    s.setValue("dmrMHz", m_dmrFreqSpin->value());
     s.setValue("volume", m_volumeSlider->value());
     s.setValue("squelch", m_squelchSlider->value());
     s.setValue("geometry", saveGeometry());

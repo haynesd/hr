@@ -16,15 +16,53 @@ namespace channels {
 struct Channel {
     double hz;
     const char* service;
-    int number;
+    int number;               // 0 = no channel number
     dsp::Mode mode;
+    const char* note = nullptr;  // e.g. "Blue Dot"
 };
 
 inline std::string label(const Channel& c)
 {
-    char s[64];
-    std::snprintf(s, sizeof s, "%s %d", c.service, c.number);
+    std::string s = c.service;
+    if (c.number > 0) s += " " + std::to_string(c.number);
+    if (c.note) s += std::string(" (") + c.note + ")";
     return s;
+}
+
+// A band where channels sit on a regular grid but there's no fixed list (repeaters, business).
+struct Band {
+    double lowHz, highHz;
+    const char* name;
+    double stepHz;  // channel grid, counted from lowHz
+    dsp::Mode mode;
+
+    bool contains(double hz) const { return hz >= lowHz && hz <= highHz; }
+    double snap(double hz) const { return lowHz + std::round((hz - lowHz) / stepHz) * stepHz; }
+};
+
+// US-oriented. Bands may overlap; bandAt() picks the narrowest one holding a frequency.
+inline const std::vector<Band>& bands()
+{
+    static const std::vector<Band> list = {
+        {26.965e6, 27.405e6, "CB band", 10e3, dsp::Mode::AM},
+        {144.0e6, 148.0e6, "2 m amateur band", 5e3, dsp::Mode::NFM},
+        {222.0e6, 225.0e6, "1.25 m amateur band", 5e3, dsp::Mode::NFM},
+        {87.5e6, 108.0e6, "FM broadcast band", 100e3, dsp::Mode::WFM},
+        {118.0e6, 137.0e6, "Airband", 25e3 / 3, dsp::Mode::AM},  // 8.33 kHz grid also covers 25 kHz
+        {450.0e6, 470.0e6, "UHF business / public safety", 6.25e3, dsp::Mode::NFM},
+        {420.0e6, 450.0e6, "70 cm amateur band", 6.25e3, dsp::Mode::NFM},
+        {150.8e6, 174.0e6, "VHF business / public safety", 2.5e3, dsp::Mode::NFM},
+    };
+    return list;
+}
+
+inline const Band* bandAt(double hz)
+{
+    const Band* best = nullptr;
+    for (const Band& b : bands())
+        if (b.contains(hz) && (!best || b.highHz - b.lowHz < best->highHz - best->lowHz))
+            best = &b;
+    return best;
 }
 
 inline const std::vector<Channel>& all()
@@ -41,9 +79,25 @@ inline const std::vector<Channel>& all()
         // GMRS repeater inputs (paired with channels 15-22).
         for (int i = 0; i < 8; ++i) add(467.5500 + 0.025 * i, "GMRS repeater input", 15 + i, nfm);
 
-        // MURS (US licence-free VHF).
+        // MURS (US licence-free VHF). Channels 4 and 5 are also the business "Blue/Green Dot".
         const double murs[] = {151.820, 151.880, 151.940, 154.570, 154.600};
         for (int i = 0; i < 5; ++i) add(murs[i], "MURS", 1 + i, nfm);
+        v[v.size() - 2].note = "Blue Dot";
+        v[v.size() - 1].note = "Green Dot";
+
+        // US business itinerant channels (the "colour dot / star" frequencies on business radios).
+        struct Named { double mhz; const char* note; };
+        const Named business[] = {
+            {151.625, "Red Dot"},     {151.955, "Purple Dot"},  {464.500, "Brown Dot"},
+            {464.550, "Yellow Dot"},  {467.7625, "J Dot"},      {467.8125, "K Dot"},
+            {467.850, "Silver Star"}, {467.875, "Gold Star"},   {467.900, "Red Star"},
+            {467.925, "Blue Star"},
+        };
+        for (const Named& b : business) v.push_back({b.mhz * 1e6, "Business", 0, nfm, b.note});
+
+        // Amateur FM simplex calling frequencies (US).
+        v.push_back({146.520e6, "2 m simplex calling", 0, nfm});
+        v.push_back({446.000e6, "70 cm simplex calling", 0, nfm});
 
         // PMR446 (Europe and elsewhere licence-free UHF), 12.5 kHz spacing.
         for (int i = 0; i < 16; ++i) add(446.00625 + 0.0125 * i, "PMR446", 1 + i, nfm);

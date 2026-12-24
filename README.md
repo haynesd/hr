@@ -60,13 +60,19 @@ display becomes a live 4.8 MHz view around the signal with a marker showing the 
 double-clicking inside that view retunes instantly. **Back to sweep** (or changing the sweep range)
 returns to the wide view.
 
-- Modes: wide FM (broadcast; de-emphasis selectable: 50 µs for Europe/Middle East/Asia, 75 µs for
-  the Americas/Korea), narrow FM (two-way radio), AM (airband). A mode is
-  picked from the band when you double-click from the sweep; change it in the Listen box.
-- Push-to-talk radios: presets for FRS/GMRS, PMR446, MURS/marine/NOAA VHF and CB sweep with 4.9 kHz
-  bins so neighbouring channels show separately. Double-clicking a signal on a known channel tunes
-  exactly to it, picks the mode (CB is AM, the rest narrow FM) and shows its name, e.g. "FRS/GMRS 1"
-  (channel plans in `src/channels.h`). Walkie-talkies only transmit while the button is held, so
+- Modes: wide FM (broadcast; de-emphasis selectable: 75 µs for the Americas/Korea, 50 µs for
+  Europe/Middle East/Asia), narrow FM (two-way radio), AM (airband, CB). A double-click starts with
+  the band's usual mode, then **Auto-detect AM / FM** watches the signal for up to 10 s and switches
+  to match: about 200 kHz wide means wide FM; for narrow signals it compares how much the strength
+  varies (AM) with how much the frequency varies (FM), after subtracting what noise alone would
+  cause. It needs a transmission at least 10 dB above the noise and gives no verdict for an idle
+  carrier. Choosing a mode yourself cancels it.
+- Push-to-talk radios: presets for FRS/GMRS, PMR446, MURS/marine/NOAA VHF, CB, amateur 2 m and
+  70 cm, and UHF business sweep with 4.9 kHz bins so neighbouring channels show separately.
+  Double-clicking a signal on a known channel (FRS/GMRS, MURS, PMR446, CB, marine, NOAA, business
+  colour-dot channels, amateur calling frequencies) tunes exactly to it with its mode and shows its
+  name, e.g. "Business (Red Dot)". In amateur, business and airband ranges it snaps to the band's
+  channel grid and shows the band (channel plans in `src/channels.h`). Walkie-talkies only transmit while the button is held, so
   watch for short bursts in the waterfall, or turn on Max hold.
 - Squelch mutes the audio while the channel power is below the threshold.
 - Audio goes to the default output device via [miniaudio](https://miniaud.io/).
@@ -90,6 +96,25 @@ raw payload. Hover a device row to see its last payload.
   several rows over time.
 - At 2.4 GHz start with LNA 32 / VGA 24 and try the RF amp if few packets arrive.
 - DSP lives in `src/ble.h` (pure C++, tested by `tests/ble_test.cpp`).
+
+## DMR (digital two-way radio)
+
+**Scan DMR** in the DMR box decodes DMR / MOTOTRBO bursts on one channel frequency (e.g. a business
+or amateur repeater output). The HackRF streams 4.8 MS/s on the channel and a bottom panel shows a
+summary (burst counts, the colour code in use) and a log of each burst: type, colour code, data type,
+level and frequency error.
+
+- Decodes the Tier I / II air interface: 4FSK demodulation at 4800 baud, sync detection for all four
+  burst types (base/mobile, voice/data), symbol-timing recovery, and the SLOT Type (Golay 20,8 FEC)
+  giving the **colour code** and data type. Only bursts that pass the sync and consistency checks are
+  shown, so an empty channel reports nothing.
+- **No audio.** Stage 1 recovers the frame metadata only. Source / talkgroup IDs (link-control / BPTC
+  FEC) and voice are later stages; DMR voice additionally needs the patent-encumbered AMBE+2 vocoder,
+  which is **not** included.
+- Set the Frequency to a known DMR channel — the waterfall shows a ~12.5 kHz flat-topped carrier when
+  one is transmitting. Mixed colour codes with no visible carrier mean there's no DMR there.
+- Only unencrypted traffic; encrypted DMR is not decoded.
+- DSP lives in `src/dmr.h` (pure C++, tested by `tests/dmr_test.cpp`).
 
 ## Hardware notes
 
@@ -132,6 +157,9 @@ the existing history.
 | `src/blescanner.*` | Bluetooth LE scanning on an advertising channel |
 | `src/ble.h` | BLE GFSK demodulation, packet decoding and advertising-data parsing (pure C++, unit-tested) |
 | `src/bleview.*` | BLE device table and packet log |
+| `src/dmrscanner.*` | DMR scanning on one channel frequency |
+| `src/dmr.h` | DMR 4FSK demodulation, sync, framing and colour-code decode (pure C++, unit-tested) |
+| `src/dmrview.*` | DMR activity summary and burst log |
 | `src/audiooutput.*` | Audio playback with a lock-free buffer |
 | `src/simulatedsource.*` | Synthetic signals for `--demo` |
 | `src/spectrumwidget.*`, `src/waterfallwidget.*` | Rendering |

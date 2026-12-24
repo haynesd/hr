@@ -24,7 +24,7 @@ int main()
     expect(462.7250, "FRS/GMRS 22");
     expect(467.5500, "GMRS repeater input 15");
     expect(151.8200, "MURS 1");
-    expect(154.6000, "MURS 5");
+    expect(154.6000, "MURS 5 (Green Dot)");
     expect(446.00625, "PMR446 1");
     expect(446.19375, "PMR446 16");
     expect(26.9650, "CB 1");
@@ -38,6 +38,26 @@ int main()
     expect(157.4250, "Marine 88");
     expect(162.5500, "NOAA weather 1");
     expect(162.4000, "NOAA weather 2");
+
+    expect(154.5700, "MURS 4 (Blue Dot)");
+    expect(151.6250, "Business (Red Dot)");
+    expect(464.5500, "Business (Yellow Dot)");
+    expect(467.9250, "Business (Blue Star)");
+    expect(146.5200, "2 m simplex calling");
+    expect(446.0000, "70 cm simplex calling");
+
+    // Bands: the narrowest band wins, and snapping follows its grid.
+    auto bandName = [](double mhz) { const auto* b = channels::bandAt(mhz * 1e6); return std::string(b ? b->name : "(none)"); };
+    CHECK(bandName(146.94) == "2 m amateur band", "2 m band: %s", bandName(146.94).c_str());
+    CHECK(bandName(443.1) == "70 cm amateur band", "70 cm band: %s", bandName(443.1).c_str());
+    CHECK(bandName(460.1) == "UHF business / public safety", "UHF band: %s", bandName(460.1).c_str());
+    CHECK(bandName(155.1) == "VHF business / public safety", "VHF band: %s", bandName(155.1).c_str());
+    CHECK(bandName(121.5) == "Airband", "airband: %s", bandName(121.5).c_str());
+    CHECK(bandName(27.1) == "CB band", "CB band: %s", bandName(27.1).c_str());
+    CHECK(bandName(2400) == "(none)", "2.4 GHz should have no PTT band");
+    CHECK(std::abs(channels::bandAt(146.9433e6)->snap(146.9433e6) - 146.945e6) < 1, "2 m snaps to 5 kHz");
+    CHECK(std::abs(channels::bandAt(118.0101e6)->snap(118.0101e6) - 118.008333e6) < 1, "airband snaps to 8.33 kHz");
+    CHECK(channels::bandAt(121.5e6)->mode == dsp::Mode::AM, "airband is AM");
 
     // Modes: CB is AM, everything else narrow FM.
     CHECK(channels::nearest(27.185e6, 100)->mode == dsp::Mode::AM, "CB mode");
