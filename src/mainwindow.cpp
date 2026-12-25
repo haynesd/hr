@@ -6,6 +6,7 @@
 #include "demod.h"
 #include "dmrscanner.h"
 #include "dmrview.h"
+#include "signallistview.h"
 #include "hackrflistener.h"
 #include "hackrfsource.h"
 #include "plotutil.h"
@@ -241,6 +242,17 @@ void MainWindow::buildUi()
     dmrForm->addRow(m_dmrButton);
     v->addWidget(dmrBox);
 
+    auto* findBox = new QGroupBox(tr("Signal finder"));
+    auto* findForm = new QFormLayout(findBox);
+    auto* findHint = new QLabel(tr("While sweeping, lists signals that can be demodulated (broadcast FM, airband, "
+                                   "two-way, marine, NOAA…). Double-click one to listen."));
+    findHint->setWordWrap(true);
+    findHint->setStyleSheet("color: #8b95a5;");
+    m_findCheck = new QCheckBox(tr("Find demodulable signals"));
+    findForm->addRow(findHint);
+    findForm->addRow(m_findCheck);
+    v->addWidget(findBox);
+
     auto* freqBox = new QGroupBox(tr("Frequency"));
     auto* freqForm = new QFormLayout(freqBox);
     m_presetCombo = new QComboBox;
@@ -332,6 +344,14 @@ void MainWindow::buildUi()
     addDockWidget(Qt::BottomDockWidgetArea, m_dmrDock);
     m_dmrDock->hide();
 
+    m_signalView = new SignalListView;
+    m_signalDock = new QDockWidget(tr("Signals found"));
+    m_signalDock->setObjectName("signals");
+    m_signalDock->setWidget(m_signalView);
+    addDockWidget(Qt::BottomDockWidgetArea, m_signalDock);
+    m_signalDock->hide();
+    connect(m_signalView, &SignalListView::activated, this, &MainWindow::onSignalDoubleClicked);
+
     m_rateLabel = new QLabel;
     m_hoverLabel = new QLabel;
     statusBar()->addWidget(m_hoverLabel, 1);
@@ -370,6 +390,8 @@ void MainWindow::buildUi()
             &MainWindow::onBleChannelChanged);
     connect(m_dmrButton, &QPushButton::clicked, this, &MainWindow::toggleDmrScan);
     connect(m_dmrFreqSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onDmrFrequencyChanged);
+    connect(m_findCheck, &QCheckBox::toggled, this, &MainWindow::onFindSignalsToggled);
+    connect(&m_signalTimer, &QTimer::timeout, this, &MainWindow::refreshSignalList);
 
     connect(m_spectrum, &SpectrumWidget::hovered, this, [this](double hz, float db) {
         m_hoverLabel->setText(std::isnan(hz) ? QString()
@@ -463,6 +485,11 @@ void MainWindow::onSweep(double startHz, double binHz, const QVector<float>& db,
     m_lastRow = db;
     m_spectrum->addRow(startHz, binHz, db);
     m_waterfall->addRow(startHz, binHz, db);
+
+    // Feed the signal finder only in real sweep mode: the listen/BLE/DMR streams deliver a narrow
+    // zoomed spectrum, not the whole band.
+    if (m_findCheck && m_findCheck->isChecked() && !isStreaming())
+        m_finder.update(startHz, binHz, std::vector<float>(db.begin(), db.end()), double(m_finderClock.elapsed()));
 }
 
 void MainWindow::onError(const QString& msg)
@@ -874,6 +901,32 @@ void MainWindow::onDmrFrequencyChanged()
     updateMarkers();
 }
 
+// ---- Signal finder ---------------------------------------------------------------------------
+
+void MainWindow::onFindSignalsToggled(bool on)
+{
+    if (on) {
+        m_finder.clear();
+        if (!m_finderClock.isValid())
+            m_finderClock.start();
+        m_signalDock->show();
+        m_signalTimer.start(400);
+        refreshSignalList();
+        if (isStreaming())
+            statusBar()->showMessage(tr("Signal finder runs while sweeping — it pauses while you listen."), 6000);
+    } else {
+        m_signalTimer.stop();
+        m_signalDock->hide();
+        m_finder.clear();
+    }
+}
+
+void MainWindow::refreshSignalList()
+{
+    const double now = double(m_finderClock.isValid() ? m_finderClock.elapsed() : 0);
+    m_signalView->setSignals(m_finder.found(now), now);
+}
+
 void MainWindow::onLevelsChanged()
 {
     const float top = float(m_refSpin->value());
@@ -981,6 +1034,7 @@ void MainWindow::loadSettings()
         const QSignalBlocker b(m_dmrFreqSpin);
         m_dmrFreqSpin->setValue(s.value("dmrMHz", 441.0).toDouble());
     }
+    m_findCheck->setChecked(s.value("findSignals", false).toBool());
     m_volumeSlider->setValue(s.value("volume", 60).toInt());
     m_squelchSlider->setValue(s.value("squelch", -100).toInt());
     restoreGeometry(s.value("geometry").toByteArray());
@@ -1016,6 +1070,7 @@ void MainWindow::saveSettings() const
     s.setValue("autoDetectMode", m_autoModeCheck->isChecked());
     s.setValue("bleChannel", m_bleChannelCombo->currentData().toInt());
     s.setValue("dmrMHz", m_dmrFreqSpin->value());
+    s.setValue("findSignals", m_findCheck->isChecked());
     s.setValue("volume", m_volumeSlider->value());
     s.setValue("squelch", m_squelchSlider->value());
     s.setValue("geometry", saveGeometry());

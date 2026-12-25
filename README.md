@@ -116,6 +116,22 @@ level and frequency error.
 - Only unencrypted traffic; encrypted DMR is not decoded.
 - DSP lives in `src/dmr.h` (pure C++, tested by `tests/dmr_test.cpp`).
 
+## Signal finder
+
+Tick **Find demodulable signals** (Signal finder box) and start a sweep. A **Signals found** panel lists
+the signals in the swept range that this app can turn into audio — broadcast FM, airband, two-way/business,
+marine, NOAA and ham voice bands — each with its guessed mode, channel or band name, level and how recently
+it was seen. **Double-click a row to listen** (the same tune + auto-detect path as double-clicking the
+waterfall).
+
+- It smooths the sweep over time, finds humps standing clear of the noise floor, keeps only those inside a
+  demodulable band (`channels::bandAt`), and tracks them across sweeps so brief transmissions persist for a
+  moment and stale ones drop. A signal that stopped transmitting is greyed until it drops.
+- It runs only while sweeping; it pauses while you listen or scan BLE/DMR (those retune the radio).
+- Band-edge artifacts (the DC spike, filter roll-off) are ignored, but strong narrowband interference in a
+  band can still be listed — double-click and the auto-detect will say "no clear signal" if it isn't real.
+- DSP lives in `src/signalfinder.h` (pure C++, tested by `tests/signalfinder_test.cpp`).
+
 ## Hardware notes
 
 - Sweep mode needs HackRF firmware 2017.02.1 or newer; update with `hackrf_spiflash` if
@@ -160,6 +176,8 @@ the existing history.
 | `src/dmrscanner.*` | DMR scanning on one channel frequency |
 | `src/dmr.h` | DMR 4FSK demodulation, sync, framing and colour-code decode (pure C++, unit-tested) |
 | `src/dmrview.*` | DMR activity summary and burst log |
+| `src/signalfinder.h` | Peak detection + signal tracking in the sweep (pure C++, unit-tested) |
+| `src/signallistview.*` | The found-signals table |
 | `src/audiooutput.*` | Audio playback with a lock-free buffer |
 | `src/simulatedsource.*` | Synthetic signals for `--demo` |
 | `src/spectrumwidget.*`, `src/waterfallwidget.*` | Rendering |

@@ -130,11 +130,12 @@ add_executable(hackrf_waterfall WIN32
   src/bleview.cpp           src/bleview.h
   src/dmrscanner.cpp        src/dmrscanner.h
   src/dmrview.cpp           src/dmrview.h
+  src/signallistview.cpp    src/signallistview.h
   src/audiooutput.cpp       src/audiooutput.h
   src/simulatedsource.cpp   src/simulatedsource.h
   src/spectrumwidget.cpp    src/spectrumwidget.h
   src/waterfallwidget.cpp   src/waterfallwidget.h
-  src/sweepsource.h src/dsp.h src/demod.h src/ble.h src/dmr.h src/channels.h src/plotutil.h
+  src/sweepsource.h src/dsp.h src/demod.h src/ble.h src/dmr.h src/channels.h src/signalfinder.h src/plotutil.h
 )
 set_source_files_properties(src/hackrfstream.cpp src/hackrflistener.cpp src/blescanner.cpp
                             src/dmrscanner.cpp
@@ -181,4 +182,6 @@ if(BUILD_TESTS)
   add_executable(dmr_test tests/dmr_test.cpp)
   target_compile_options(dmr_test PRIVATE ${FAST_DSP_FLAGS})
   add_test(NAME dmr_test COMMAND dmr_test)
+  add_executable(signalfinder_test tests/signalfinder_test.cpp)
+  add_test(NAME signalfinder_test COMMAND signalfinder_test)
 endif()

@@ -1,5 +1,6 @@
 #pragma once
 #include "demod.h"  // dsp::Mode
+#include "signalfinder.h"
 #include "sweepsource.h"
 
 #include <QElapsedTimer>
@@ -21,6 +22,7 @@ class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class SignalListView;
 class SpectrumWidget;
 class WaterfallWidget;
 
@@ -58,6 +60,8 @@ private slots:
     void onBleChannelChanged();
     void toggleDmrScan();
     void onDmrFrequencyChanged();
+    void onFindSignalsToggled(bool on);
+    void refreshSignalList();
 
 private:
     void tuneTo(double hz);
@@ -132,6 +136,14 @@ private:
     QDoubleSpinBox* m_dmrFreqSpin = nullptr;
     QPushButton* m_dmrButton = nullptr;
     int m_dmrBurstsSinceRate = 0;
+
+    // Signal finder (lists demodulable signals in the sweep)
+    SignalFinder m_finder;
+    SignalListView* m_signalView = nullptr;
+    QDockWidget* m_signalDock = nullptr;
+    QCheckBox* m_findCheck = nullptr;
+    QTimer m_signalTimer;
+    QElapsedTimer m_finderClock;
 
     QTimer m_restartTimer;  // debounces retunes while the user is typing
     QTimer m_rateTimer;
