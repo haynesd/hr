@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <QPalette>
 #include <QStyleFactory>
 #include <QVector>
@@ -10,6 +11,7 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     QApplication::setOrganizationName("hackrf-waterfall");
     QApplication::setApplicationName("HackRF Waterfall");
+    QApplication::setWindowIcon(QIcon(":/appicon.png"));  // title bar / taskbar
 
     // Rows cross from the libusb thread to the GUI thread through a queued signal.
     qRegisterMetaType<QVector<float>>("QVector<float>");

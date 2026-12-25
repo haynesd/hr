@@ -4,6 +4,7 @@ project(hackrf_waterfall VERSION 1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)  # compiles resources/appicon.qrc (window/taskbar icon)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -120,7 +121,15 @@ else()
 endif()
 
 # ---- App ----------------------------------------------------------------------
+# App icon: the .ico is linked into the .exe via the Windows resource script (Explorer / taskbar),
+# and the .qrc embeds a PNG that main.cpp sets as the window icon.
+set(APP_RESOURCES resources/appicon.qrc)
+if(WIN32)
+  list(APPEND APP_RESOURCES resources/app.rc)
+endif()
+
 add_executable(hackrf_waterfall WIN32
+  ${APP_RESOURCES}
   src/main.cpp
   src/mainwindow.cpp        src/mainwindow.h
   src/hackrfsource.cpp      src/hackrfsource.h
